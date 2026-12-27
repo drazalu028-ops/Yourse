@@ -808,3 +808,330 @@ def extract_wire_structural_features(
 
     return features_map, ml_scores, wire_metrics
 
+def scan_trojan_anomalies_neuro_symbolic(
+    ckt: UnifiedCircuit,
+    features_map: Dict[str, List[float]],
+    wire_metrics: Dict[str, dict],
+    brain: AnymsNeuroSymbolicBrain,
+    max_verify_cycles: int = 12,
+) -> dict:
+    coi_po = ckt.get_cone_of_influence(ckt.primary_outputs)
+    shadow_wires = sorted(list(ckt.wires - coi_po))
+    internal_wires = [w for w in sorted(ckt.wires) if w not in ckt.primary_inputs]
+
+    anomalies = []
+    trigger_waveforms: Dict[str, List[Dict[str, int]]] = {}
+    training_pairs: List[Tuple[List[float], float]] = []
+
+    for w in internal_wires:
+        wm = wire_metrics[w]
+        act = wm["activity"]
+        z_rob = wm["huber_z"]
+        ml_pct = wm["ml_prob"]
+
+        if act <= 0.015 or z_rob >= 2.5 or w in shadow_wires or ml_pct >= 65.0:
+            threat_index = round(min(100.0, ml_pct * 0.65 + (25.0 if w in shadow_wires else 0.0) + min(z_rob * 4.0, 20.0)), 1)
+            classification = "RARE_TRIGGER_ANOMALY"
+            ground_truth_label = 0.6
+
+            if w in shadow_wires:
+                classification = "SHADOW_UNOBSERVABLE_TROJAN"
+                ground_truth_label = 1.0
+            elif act == 0.0:
+                coi_w = ckt.get_cone_of_influence([w])
+                unroller_w = SymbolicCNFUnroller(ckt, coi_w)
+                depth_check = max_verify_cycles if len(ckt.dffs) > 0 else 1
+                sat_w = HybridSatSolver()
+                tv_w = unroller_w.unroll(sat_w, cycles=depth_check, free_initial_state=False)
+                target_val = 1 if wm["p1"] == 0.0 else 0
+                sat_w.add_clause([tv_w[depth_check - 1][w] if target_val == 1 else -tv_w[depth_check - 1][w]])
+                st_w, mod_w = sat_w.solve(timeout_sec=0.8)
+
+                if st_w == "SAT" and mod_w is not None:
+                    classification = "PROVEN_HIDDEN_TRIGGER (SAT)"
+                    threat_index = min(100.0, round(threat_index + 20.0, 1))
+                    ground_truth_label = 1.0
+                    seq_w = [
+                        {pi: (1 if mod_w.get(tv_w[s].get(pi, -1), False) else 0) for pi in ckt.primary_inputs}
+                        for s in range(depth_check)
+                    ]
+                    trigger_waveforms[w] = simulate_circuit(ckt, seq_w)
+                elif st_w == "UNSAT":
+                    classification = "DEAD_CONSTANT_LOGIC (UNSAT)"
+                    threat_index = round(threat_index * 0.35, 1)
+                    ground_truth_label = 0.0
+
+            training_pairs.append((features_map[w], ground_truth_label))
+            anomalies.append({
+                "wire": w,
+                "prob_one": wm["p1"],
+                "activity_rate": act,
+                "huber_mad_zscore": z_rob,
+                "ml_threat_prob_pct": ml_pct,
+                "threat_index_pct": threat_index,
+                "classification": classification,
+            })
+        else:
+            training_pairs.append((features_map[w], 0.0))
+
+    brain.update_from_verified_ground_truth(training_pairs, ckt.name)
+    anomalies.sort(key=lambda x: -x["threat_index_pct"])
+
+    return {
+        "shadow_unobservable_wires": shadow_wires,
+        "suspicious_anomalies": anomalies,
+        "proven_trigger_waveforms": trigger_waveforms,
+        "trojan_risk_flag": len(shadow_wires) > 0 or any(a["threat_index_pct"] >= 50.0 for a in anomalies),
+        "knowledge_bank_stats": {
+            "total_trained_samples": brain.trained_samples,
+            "circuits_learned_count": len(brain.circuits_learned),
+        },
+    }
+
+
+def export_audit_to_dbf_and_csv(report: dict, out_dir: Path) -> Tuple[Path, Path]:
+    ckt_name = report["circuit_name"]
+    dbf_path = out_dir / f"{ckt_name}_Audit_Table.dbf"
+    csv_path = out_dir / f"{ckt_name}_Audit_Table.csv"
+
+    records = []
+    for anom in report["security_trojan_scan"]["suspicious_anomalies"]:
+        records.append((
+            "SECURITY", anom["wire"], anom["classification"],
+            anom["threat_index_pct"], anom["prob_one"], anom["activity_rate"], anom["huber_mad_zscore"],
+        ))
+    for vec in report["atpg_audit"]["proven_vectors"]:
+        records.append((
+            "ATPG_VEC", vec["primary_fault"], f"DETECTED_IN_{vec['cycles']}_CYCLES",
+            100.0, 1.0, 0.0, 0.0,
+        ))
+
+    csv_lines = ["STAGE,ITEM_WIRE,VERDICT,THREAT_PCT,PROB_ONE,ACTIVITY,Z_SCORE"]
+    for r in records:
+        csv_lines.append(",".join(str(x) for x in r))
+    csv_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    fields = [
+        ("STAGE", "C", 12, 0), ("ITEM_WIRE", "C", 24, 0), ("VERDICT", "C", 28, 0),
+        ("THREAT_PCT", "N", 7, 1), ("PROB_ONE", "N", 8, 4), ("ACTIVITY", "N", 8, 4), ("Z_SCORE", "N", 8, 2),
+    ]
+    now = datetime.now(timezone.utc).date()
+    header_len = 32 + (32 * len(fields)) + 1
+    record_len = 1 + sum(f[2] for f in fields)
+
+    with open(dbf_path, "wb") as f:
+        header = bytearray(32)
+        header[0] = 0x03
+        header[1], header[2], header[3] = now.year - 1900, now.month, now.day
+        struct.pack_into("<I", header, 4, len(records))
+        struct.pack_into("<H", header, 8, header_len)
+        struct.pack_into("<H", header, 10, record_len)
+        f.write(header)
+        for name, ftype, flen, fdec in fields:
+            desc = bytearray(32)
+            bname = name.encode("ascii")[:10]
+            desc[0:len(bname)] = bname
+            desc[11], desc[16], desc[17] = ord(ftype), flen, fdec
+            f.write(desc)
+        f.write(b"\x0D")
+        for r in records:
+            rec = bytearray(record_len)
+            rec[0] = ord(" ")
+            off = 1
+            for val, (_, ftype, flen, fdec) in zip(r, fields):
+                if ftype == "C":
+                    s = str(val).encode("ascii", errors="replace")[:flen].ljust(flen, b" ")
+                else:
+                    fmt = f"%{flen}.{fdec}f" if fdec > 0 else f"%{flen}d"
+                    txt = (fmt % float(val)).rjust(flen, " ")[-flen:]
+                    s = txt.encode("ascii")
+                rec[off:off + flen] = s
+                off += flen
+            f.write(rec)
+        f.write(b"\x1A")
+
+    return dbf_path, csv_path
+def export_executive_pdf_and_charts(report: dict, out_dir: Path) -> Tuple[Optional[Path], Optional[Path]]:
+    if not HAS_REPORTING_LIBS:
+        return None, None
+
+    png_path = out_dir / f"{report['circuit_name']}_Audit_Chart.png"
+    pdf_path = out_dir / f"{report['circuit_name']}_Executive_Report.pdf"
+    atpg = report["atpg_audit"]
+    sec = report["security_trojan_scan"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.8), dpi=220)
+    labels = ["Detected\n(Proven)", "Untestable\n(UNSAT)", "Aborted /\nDepth-Limit"]
+    counts = [atpg["detected_faults_count"], atpg["proven_untestable_count"], atpg["aborted_or_depth_limited_count"]]
+    bars = axes[0].bar(labels, counts, color=["#2ca02c", "#1f77b4", "#ff7f0e"], width=0.55)
+    axes[0].set_title("Strict 3-State Fault Accounting")
+    axes[0].set_ylabel("Fault Count")
+    axes[0].grid(axis="y", linestyle=":", alpha=0.6)
+    for bar, c in zip(bars, counts):
+        axes[0].text(bar.get_x() + bar.get_width() / 2, c + 0.3, str(c), ha="center", va="bottom", fontweight="bold")
+
+    anoms = sec["suspicious_anomalies"][:10]
+    if anoms:
+        w_names = [a["wire"] for a in anoms]
+        w_threats = [a["threat_index_pct"] for a in anoms]
+        axes[1].barh(w_names[::-1], w_threats[::-1], color="#d62728", alpha=0.85)
+        axes[1].set_title("Top Neuro-Symbolic Threat Index (%)")
+        axes[1].set_xlabel("Threat Score (0-100%)")
+        axes[1].set_xlim(0, 105)
+        axes[1].grid(axis="x", linestyle=":", alpha=0.6)
+    else:
+        axes[1].text(0.5, 0.5, "No Security Anomalies Detected", ha="center", va="center", fontsize=11)
+        axes[1].set_title("Security Anomaly Scan")
+
+    fig.suptitle(f"Anyms EDA Studio Pro — {report['circuit_name']}", fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(png_path, dpi=220)
+
+    with PdfPages(pdf_path) as pdf:
+        pfig = plt.figure(figsize=(8.27, 11.69))
+        ax = pfig.add_subplot(111)
+        ax.axis("off")
+        ax.text(0.5, 0.96, "ANYMS EDA STUDIO PRO — EXECUTIVE AUDIT REPORT", ha="center", va="top", fontsize=13, fontweight="bold")
+        ax.text(0.5, 0.935, f"Circuit: {report['circuit_name']} | Backend: {report['sat_backend']}", ha="center", va="top", fontsize=9, color="#444444")
+
+        fv, st, kb = report["formal_verification"], report["stats"], sec["knowledge_bank_stats"]
+        rows = [
+            ["Primary Inputs / Outputs", f"{st['primary_inputs']} PI / {st['primary_outputs']} PO"],
+            ["Flip-Flops / Logic Gates", f"{st['flip_flops']} DFFs / {st['gates']} Gates"],
+            ["Critical Logic Path Depth", f"{st['critical_path_depth']} Levels"],
+            ["Formal Target Wire", str(fv.get("target_wire", "N/A"))],
+            ["Formal Verification Verdict", str(fv.get("status", "N/A"))],
+            ["Distilled Invariants Used", str(fv.get("active_invariants_used", 0))],
+            ["Raw Fault Coverage", f"{atpg['raw_fault_coverage_pct']}% ({atpg['detected_faults_count']}/{atpg['total_faults']})"],
+            ["Strict Test Efficiency", f"{atpg['strict_test_efficiency_pct']}%"],
+            ["Knowledge Bank Samples", f"{kb['total_trained_samples']} ({kb['circuits_learned_count']} circuits)"],
+            ["Audit Execution Time", f"{report['elapsed_seconds']} sec"],
+        ]
+        tbl = ax.table(cellText=rows, colLabels=["Audit Metric", "Verified Result"], bbox=[0.07, 0.52, 0.86, 0.38])
+        tbl.auto_set_font_size(False)
+        tbl.set_fontsize(8.5)
+
+        details = [
+            f"Critical Path: {' -> '.join(st['critical_path_wires'][:12])}",
+            f"Shadow Wires (Unobservable): {sec['shadow_unobservable_wires']}",
+            f"Top Threats: {json.dumps(sec['suspicious_anomalies'][:3], ensure_ascii=False)}",
+            f"Sample ATPG Vectors: {json.dumps(atpg['proven_vectors'][:2], ensure_ascii=False)}",
+        ]
+        wrapped = "\n\n".join(textwrap.fill(d, width=82) for d in details)
+        ax.text(0.07, 0.49, wrapped, ha="left", va="top", fontsize=7.5, family="monospace")
+        pdf.savefig(pfig, bbox_inches="tight")
+        plt.close(pfig)
+        pdf.savefig(fig, bbox_inches="tight")
+
+    plt.close(fig)
+    return pdf_path, png_path
+
+
+def run_anyms_studio_audit(
+    circuit_code: str,
+    file_ext: str = ".bench",
+    target_bug_wire: str = "",
+    circuit_name: str = "Anyms_DUT",
+    max_atpg_depth: int = 20,
+    out_dir: Path = Path("./Anyms_EDA_Output"),
+) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stream_file = out_dir / f"{circuit_name}_live_stream.jsonl"
+    if stream_file.exists():
+        stream_file.unlink()
+
+    t_start = time.perf_counter()
+    brain = AnymsNeuroSymbolicBrain(out_dir / "anyms_knowledge_bank.json")
+    ckt = UnifiedCircuit.from_verilog_with_yosys_fallback(circuit_code, name=circuit_name) if file_ext.lower() == ".v" else UnifiedCircuit.from_bench_text(circuit_code, name=circuit_name)
+    crit_depth, crit_path = ckt.extract_critical_logic_path()
+
+    rng = random.Random(2026)
+    explore_seq = [{pi: rng.randint(0, 1) for pi in ckt.primary_inputs} for _ in range(2000)]
+    explore_trace = simulate_circuit(ckt, explore_seq)
+    features_map, ml_scores, wire_metrics = extract_wire_structural_features(ckt, explore_trace, brain)
+
+    bug_wire = target_bug_wire.strip() or (ckt.primary_outputs[0] if ckt.primary_outputs else "")
+    coi_target = ckt.get_cone_of_influence([bug_wire]) if bug_wire in ckt.wires else set()
+    proven_invs = distill_inductive_invariants(ckt, coi_target, explore_trace)
+    formal_res = verify_property_strengthened_kinduction(ckt, bug_wire, proven_invs, max_k=25)
+    append_jsonl_stream(stream_file, {"stage": "FORMAL_VERIFICATION", "data": {k: v for k, v in formal_res.items() if k != "full_waveform_trace"}})
+
+    security_scan = scan_trojan_anomalies_neuro_symbolic(ckt, features_map, wire_metrics, brain)
+    clean_sec = {k: v for k, v in security_scan.items() if k != "proven_trigger_waveforms"}
+    append_jsonl_stream(stream_file, {"stage": "SECURITY_SCAN", "data": clean_sec})
+
+    coi_po = ckt.get_cone_of_influence(ckt.primary_outputs)
+    unroller_atpg = SymbolicCNFUnroller(ckt, coi_po)
+    sorted_wires = sorted(ckt.wires, key=lambda w: ml_scores.get(w, 0.0), reverse=True)
+    remaining_faults: Set[Tuple[str, int]] = {(w, v) for w in sorted_wires for v in (0, 1)}
+    ordered_fault_queue = [(w, v) for w in sorted_wires for v in (0, 1)]
+    total_f = len(remaining_faults)
+
+    detected_faults, proven_untestable, aborted_timeout, proven_vectors = [], [], [], []
+    depth_limit = max_atpg_depth if len(ckt.dffs) > 0 else 1
+
+    for w, sa in ordered_fault_queue:
+        if (w, sa) not in remaining_faults:
+            continue
+        if w not in coi_po:
+            remaining_faults.remove((w, sa))
+            proven_untestable.append(f"{w}@SA{sa} (Outside PO Cone)")
+            continue
+
+        is_det, had_timeout = False, False
+        for d in range(1, depth_limit + 1):
+            sat = HybridSatSolver()
+            shared_pis = [{pi: sat.new_var() for pi in ckt.primary_inputs if pi in coi_po} for _ in range(d)]
+            g_vars = unroller_atpg.unroll(sat, d, fault=None, shared_pi_vars=shared_pis)
+            b_vars = unroller_atpg.unroll(sat, d, fault=(w, sa), shared_pi_vars=shared_pis)
+
+            diff_lits = []
+            for po in ckt.primary_outputs:
+                dv = sat.new_var()
+                sat.encode_xor(g_vars[d - 1][po], b_vars[d - 1][po], dv)
+                diff_lits.append(dv)
+            sat.add_clause(diff_lits)
+
+            status, model = sat.solve(timeout_sec=1.0)
+            if status == "SAT" and model is not None:
+                vec_seq = [{pi: (1 if model.get(shared_pis[s].get(pi, -1), False) else 0) for pi in ckt.primary_inputs} for s in range(d)]
+                tg = simulate_circuit(ckt, vec_seq, None)
+                tb = simulate_circuit(ckt, vec_seq, (w, sa))
+                assert any(tg[-1][po] != tb[-1][po] for po in ckt.primary_outputs), "ATPG Self-Check Failed!"
+
+                is_det = True
+                proven_vectors.append({"primary_fault": f"{w}@SA{sa}", "cycles": d, "vectors": vec_seq, "full_waveform_trace": tg})
+                append_jsonl_stream(stream_file, {"stage": "ATPG_VECTOR", "data": {"primary_fault": f"{w}@SA{sa}", "cycles": d, "vectors": vec_seq}})
+
+                newly_dropped = [
+                    (rw, rsa) for rw, rsa in list(remaining_faults)
+                    if any(tg[step][po] != simulate_circuit(ckt, vec_seq, (rw, rsa))[step][po] for step in range(len(vec_seq)) for po in ckt.primary_outputs)
+                ]
+                for item in newly_dropped:
+                    remaining_faults.remove(item)
+                    detected_faults.append(f"{item[0]}@SA{item[1]}")
+                break
+            elif status == "TIMEOUT":
+                had_timeout = True
+                break
+
+        if not is_det and (w, sa) in remaining_faults:
+            remaining_faults.remove((w, sa))
+            if had_timeout:
+                aborted_timeout.append(f"{w}@SA{sa}")
+            elif len(ckt.dffs) == 0:
+                proven_untestable.append(f"{w}@SA{sa} (Proven Redundant UNSAT)")
+            else:
+                aborted_timeout.append(f"{w}@SA{sa} (Unresolved up to depth {depth_limit})")
+
+    det_cnt, untest_cnt, abort_cnt = len(detected_faults), len(proven_untestable), len(aborted_timeout)
+    assert det_cnt + untest_cnt + abort_cnt == total_f, "Fault Accounting Mismatch!"
+
+    raw_cov = (det_cnt / total_f * 100.0) if total_f > 0 else 100.0
+    testable_den = total_f - untest_cnt
+    strict_eff = (det_cnt / testable_den * 100.0) if testable_den > 0 else 100.0
+
+    clean_formal = {k: v for k, v in formal_res.items() if k != "full_waveform_trace"}
+    clean_vectors = [{k: v for k, v in pv.items() if k != "full_waveform_trace"} for pv in proven_vectors]
+
+    report = {
