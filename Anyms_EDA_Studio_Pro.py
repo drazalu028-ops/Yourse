@@ -1227,3 +1227,186 @@ module secure_fsm_trojan (
 endmodule
 """
 
+class AnymsDesktopDashboard:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Anyms EDA Studio Pro v1.0 — Neuro-Symbolic Formal & Security Suite")
+        self.root.geometry("1280x820")
+        self.current_file: Optional[Path] = None
+        self.current_ext: str = ".v"
+        self.current_report: Optional[dict] = None
+        self._build_layout()
+        self._load_builtin_benchmark(".v")
+
+    def _build_layout(self):
+        top_bar = ttk.Frame(self.root, padding=(12, 8))
+        top_bar.pack(fill="x")
+        ttk.Label(top_bar, text="ANYMS EDA STUDIO PRO v1.0", font=("Segoe UI", 13, "bold"), foreground="#1a237e").pack(side="left")
+
+        btn_box = ttk.Frame(top_bar)
+        btn_box.pack(side="right")
+        ttk.Button(btn_box, text="Open (.bench / .v)", command=self.open_circuit_file).pack(side="left", padx=4)
+        ttk.Button(btn_box, text="Demo .BENCH", command=lambda: self._load_builtin_benchmark(".bench")).pack(side="left", padx=4)
+        ttk.Button(btn_box, text="Demo Verilog (.v)", command=lambda: self._load_builtin_benchmark(".v")).pack(side="left", padx=4)
+        self.target_var = tk.StringVar(value="alarm_out")
+        ttk.Entry(btn_box, textvariable=self.target_var, width=16).pack(side="left", padx=4)
+        self.run_btn = ttk.Button(btn_box, text="RUN DEEP AUDIT", command=self.start_audit_thread)
+        self.run_btn.pack(side="left", padx=4)
+
+        kpi_frame = ttk.Frame(self.root, padding=(12, 4))
+        kpi_frame.pack(fill="x")
+        self.kpi_labels: Dict[str, ttk.Label] = {}
+        for idx, (key, title) in enumerate([("circuit", "Circuit"), ("formal", "Formal"), ("coverage", "Coverage"), ("security", "Security"), ("kb", "ML Bank")]):
+            card = ttk.LabelFrame(kpi_frame, text=title, padding=(8, 4))
+            card.grid(row=0, column=idx, sticky="nsew", padx=4)
+            kpi_frame.columnconfigure(idx, weight=1)
+            lbl = ttk.Label(card, text="—", font=("Segoe UI", 10, "bold"))
+            lbl.pack(anchor="w")
+            self.kpi_labels[key] = lbl
+
+        paned = ttk.PanedWindow(self.root, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=12, pady=8)
+
+        left_frame = ttk.LabelFrame(paned, text="Netlist Source (.bench / .v)", padding=6)
+        paned.add(left_frame, weight=2)
+        self.code_text = tk.Text(left_frame, wrap="none", font=("Consolas", 10), bg="#1e1e1e", fg="#d4d4d4")
+        self.code_text.pack(fill="both", expand=True)
+
+        nb = ttk.Notebook(paned)
+        paned.add(nb, weight=3)
+
+        tab_sec = ttk.Frame(nb, padding=8)
+        nb.add(tab_sec, text="Security & Anomalies")
+        self.shadow_lbl = ttk.Label(tab_sec, text="Shadow Wires: —", foreground="#b71c1c")
+        self.shadow_lbl.pack(anchor="w")
+        cols = ("wire", "class", "threat", "ml_prob", "activity", "zscore")
+        self.sec_tree = ttk.Treeview(tab_sec, columns=cols, show="headings")
+        for c in cols:
+            self.sec_tree.heading(c, text=c.upper())
+            self.sec_tree.column(c, width=110, anchor="center")
+        self.sec_tree.pack(fill="both", expand=True)
+
+        tab_wave = ttk.Frame(nb, padding=8)
+        nb.add(tab_wave, text="Waveform Viewer")
+        self.trace_selector = ttk.Combobox(tab_wave, state="readonly", width=44)
+        self.trace_selector.pack(anchor="w", pady=4)
+        self.trace_selector.bind("<<ComboboxSelected>>", self.on_trace_selected)
+        self.wave_canvas = tk.Canvas(tab_wave, bg="#121212")
+        self.wave_canvas.pack(fill="both", expand=True)
+
+        tab_json = ttk.Frame(nb, padding=8)
+        nb.add(tab_json, text="JSON Report")
+        self.report_text = tk.Text(tab_json, wrap="word", font=("Consolas", 9.5))
+        self.report_text.pack(fill="both", expand=True)
+
+        self.status_var = tk.StringVar(value="Ready.")
+        ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w").pack(fill="x", side="bottom")
+    def _load_builtin_benchmark(self, ext: str):
+        self.current_file, self.current_ext = None, ext
+        self.code_text.delete("1.0", "end")
+        self.code_text.insert("1.0", DEFAULT_VERILOG if ext == ".v" else DEFAULT_BENCH)
+
+    def open_circuit_file(self):
+        picked = filedialog.askopenfilename(filetypes=[("Netlists", "*.bench *.v"), ("All", "*.*")])
+        if picked:
+            p = Path(picked)
+            self.current_file, self.current_ext = p, p.suffix.lower() if p.suffix.lower() in (".bench", ".v") else ".bench"
+            self.code_text.delete("1.0", "end")
+            self.code_text.insert("1.0", p.read_text(encoding="utf-8", errors="ignore"))
+
+    def start_audit_thread(self):
+        code_str = self.code_text.get("1.0", "end").strip()
+        if not code_str:
+            return
+        ckt_name = self.current_file.stem if self.current_file else f"Demo_{self.current_ext.lstrip('.')}_DUT"
+        self.run_btn.configure(state="disabled")
+        self.status_var.set("Running Deep Audit...")
+
+        def worker():
+            try:
+                rep = run_anyms_studio_audit(code_str, self.current_ext, self.target_var.get().strip(), ckt_name)
+                self.root.after(0, lambda: self._on_audit_complete(rep))
+            except Exception as exc:
+                self.root.after(0, lambda: (self.run_btn.configure(state="normal"), messagebox.showerror("Error", str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_audit_complete(self, rep: dict):
+        self.run_btn.configure(state="normal")
+        self.current_report = rep
+        st, fv, atpg, sec = rep["stats"], rep["formal_verification"], rep["atpg_audit"], rep["security_trojan_scan"]
+        self.kpi_labels["circuit"].configure(text=f"{st['gates']}G / {st['flip_flops']}DFF")
+        self.kpi_labels["formal"].configure(text=fv.get("status", "N/A"))
+        self.kpi_labels["coverage"].configure(text=f"{atpg['raw_fault_coverage_pct']}%")
+        self.kpi_labels["security"].configure(text="HIGH RISK" if sec["trojan_risk_flag"] else "CLEAN")
+        self.kpi_labels["kb"].configure(text=f"{sec['knowledge_bank_stats']['total_trained_samples']} samples")
+
+        for item in self.sec_tree.get_children():
+            self.sec_tree.delete(item)
+        self.shadow_lbl.configure(text=f"Shadow Wires: {sec['shadow_unobservable_wires']}")
+        for a in sec["suspicious_anomalies"]:
+            self.sec_tree.insert("", "end", values=(a["wire"], a["classification"], f"{a['threat_index_pct']}%", f"{a['ml_threat_prob_pct']}%", a["activity_rate"], a["huber_mad_zscore"]))
+
+        wf = rep.get("_gui_waveforms", {})
+        opts = []
+        if wf.get("formal_cex"):
+            opts.append(f"Formal Counterexample ({fv.get('target_wire')})")
+        opts.extend([f"Trojan Trigger: {w}" for w in wf.get("trojan_triggers", {})])
+        opts.extend([f"ATPG: {f}" for f in wf.get("atpg_traces", {})])
+        self.trace_selector["values"] = opts
+        if opts:
+            self.trace_selector.current(0)
+            self.on_trace_selected(None)
+
+        clean_rep = {k: v for k, v in rep.items() if not k.startswith("_")}
+        self.report_text.delete("1.0", "end")
+        self.report_text.insert("1.0", json.dumps(clean_rep, indent=2, ensure_ascii=False))
+        self.status_var.set(f"Done in {rep['elapsed_seconds']}s! Saved to {wf.get('output_dir')}")
+
+    def on_trace_selected(self, _):
+        if not self.current_report:
+            return
+        sel = self.trace_selector.get()
+        wf = self.current_report.get("_gui_waveforms", {})
+        if sel.startswith("Formal"):
+            tr = wf.get("formal_cex", [])
+        elif sel.startswith("Trojan Trigger: "):
+            tr = wf.get("trojan_triggers", {}).get(sel.replace("Trojan Trigger: ", "", 1), [])
+        else:
+            tr = wf.get("atpg_traces", {}).get(sel.replace("ATPG: ", "", 1), [])
+        self._draw_waveforms(wf.get("signals_order", []), tr)
+
+    def _draw_waveforms(self, signals: List[str], trace: List[Dict[str, int]]):
+        c = self.wave_canvas
+        c.delete("all")
+        if not trace or not signals:
+            return
+        lm, tm, rh, sw = 120, 30, 32, 55
+        for t in range(len(trace) + 1):
+            x = lm + t * sw
+            c.create_line(x, tm - 8, x, tm + len(signals) * rh, fill="#263238", dash=(2, 2))
+            if t < len(trace):
+                c.create_text(x + sw / 2, tm - 15, text=f"C{t}", fill="#90a4ae", font=("Consolas", 9))
+        for idx, sig in enumerate(signals):
+            yb = tm + idx * rh
+            yh, yl = yb + 6, yb + rh - 6
+            c.create_text(lm - 8, (yh + yl) / 2, text=sig, anchor="e", fill="#eceff1", font=("Consolas", 9))
+            py = None
+            for t, step in enumerate(trace):
+                v = step.get(sig, 0)
+                y = yh if v == 1 else yl
+                x0, x1 = lm + t * sw, lm + (t + 1) * sw
+                if py is not None and py != y:
+                    c.create_line(x0, py, x0, y, fill="#00e676", width=2)
+                c.create_line(x0, y, x1, y, fill="#00e676" if v == 1 else "#29b6f6", width=2)
+                py = y
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and os.path.isfile(sys.argv[1]):
+        p = Path(sys.argv[1])
+        rep = run_anyms_studio_audit(p.read_text(encoding="utf-8", errors="ignore"), p.suffix.lower(), sys.argv[2] if len(sys.argv) >= 3 else "", p.stem)
+        print(json.dumps({k: v for k, v in rep.items() if not k.startswith("_")}, indent=2, ensure_ascii=False))
+    else:
+        root = tk.Tk()
+        AnymsDesktopDashboard(root)
+        root.mainloop()
