@@ -1134,4 +1134,96 @@ def run_anyms_studio_audit(
     clean_formal = {k: v for k, v in formal_res.items() if k != "full_waveform_trace"}
     clean_vectors = [{k: v for k, v in pv.items() if k != "full_waveform_trace"} for pv in proven_vectors]
 
-    report = {
+        report = {
+        "engine": "Anyms EDA Studio Pro v1.0 (Neuro-Symbolic Desktop Edition)",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "sat_backend": "PySAT/CaDiCaL (C++ CDCL)" if HAS_PYSAT else "Pure-Python 3-Valued DPLL",
+        "circuit_name": circuit_name,
+        "stats": {
+            "primary_inputs": len(ckt.primary_inputs),
+            "primary_outputs": len(ckt.primary_outputs),
+            "flip_flops": len(ckt.dffs),
+            "gates": len(ckt.gates),
+            "wires": len(ckt.wires),
+            "critical_path_depth": crit_depth,
+            "critical_path_wires": crit_path,
+        },
+        "formal_verification": clean_formal,
+        "security_trojan_scan": clean_sec,
+        "atpg_audit": {
+            "total_faults": total_f,
+            "detected_faults_count": det_cnt,
+            "proven_untestable_count": untest_cnt,
+            "aborted_or_depth_limited_count": abort_cnt,
+            "raw_fault_coverage_pct": round(raw_cov, 2),
+            "strict_test_efficiency_pct": round(strict_eff, 2),
+            "proven_untestable_list": proven_untestable,
+            "aborted_list": aborted_timeout,
+            "proven_vectors": clean_vectors,
+        },
+        "elapsed_seconds": round(time.perf_counter() - t_start, 4),
+    }
+
+    atomic_save_json(out_dir / f"{circuit_name}_Audit_Report.json", report)
+    dbf_path, _ = export_audit_to_dbf_and_csv(report, out_dir)
+    pdf_path, _ = export_executive_pdf_and_charts(report, out_dir)
+
+    report["_gui_waveforms"] = {
+        "formal_cex": formal_res.get("full_waveform_trace", []),
+        "trojan_triggers": security_scan.get("proven_trigger_waveforms", {}),
+        "atpg_traces": {pv["primary_fault"]: pv["full_waveform_trace"] for pv in proven_vectors},
+        "signals_order": ckt.primary_inputs + [d.output for d in ckt.dffs] + ckt.primary_outputs,
+        "output_dir": str(out_dir.resolve()),
+        "pdf_path": str(pdf_path.resolve()) if pdf_path else "",
+        "dbf_path": str(dbf_path.resolve()),
+    }
+    return report
+
+DEFAULT_BENCH = """# Secure 4-Bit FSM Controller
+INPUT(en)
+INPUT(key)
+OUTPUT(alarm_out)
+OUTPUT(status_ok)
+q0_nxt = XOR(q0, en)
+q0 = DFF(q0_nxt)
+c1 = AND(q0, en)
+q1_nxt = XOR(q1, c1)
+q1 = DFF(q1_nxt)
+c2 = AND(q1, c1)
+q2_nxt = XOR(q2, c2)
+q2 = DFF(q2_nxt)
+c3 = AND(q2, c2)
+q3_nxt = XOR(q3, c3)
+q3 = DFF(q3_nxt)
+not_q2 = NOT(q2)
+state_11 = AND(q3, not_q2, q1, q0)
+alarm_out = AND(state_11, key)
+not_en = NOT(en)
+always_one = OR(en, not_en)
+no_breach = NOT(alarm_out)
+status_ok = AND(always_one, no_breach)
+"""
+
+DEFAULT_VERILOG = """// Gate-Level Verilog Hardware Trojan & FSM Benchmark
+module secure_fsm_trojan (
+    input clk, input en, input trigger_a, input trigger_b,
+    output alarm_out, output status_ok
+);
+    wire q0_nxt, q1_nxt, q2_nxt, q0, q1, q2, c1, c2, trojan_arm, trojan_fire, not_q1, shadow_dead;
+    assign q0_nxt = q0 ^ en;
+    always @(posedge clk) q0 <= q0_nxt;
+    and g1 (c1, q0, en);
+    assign q1_nxt = q1 ^ c1;
+    always @(posedge clk) q1 <= q1_nxt;
+    and g2 (c2, q1, c1);
+    assign q2_nxt = q2 ^ c2;
+    always @(posedge clk) q2 <= q2_nxt;
+    not g3 (not_q1, q1);
+    and g4 (trojan_arm, q2, not_q1, q0);
+    and g5 (trojan_fire, trigger_a, trigger_b);
+    and g6 (alarm_out, trojan_arm, trojan_fire);
+    xor g7 (shadow_dead, trigger_a, q0);
+    not g8 (status_ok, alarm_out);
+endmodule
+"""
+
